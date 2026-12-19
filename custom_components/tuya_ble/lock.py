@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
+import hmac
+import logging
 import os
 import stat
 import time
@@ -18,13 +21,19 @@ from homeassistant.components.lock import (
     LockEntityFeature,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
+from homeassistant.const import CONF_ADDRESS, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import storage
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, DPCode
+from .const import (
+    CONF_ACCESS_ID,
+    CONF_ACCESS_SECRET,
+    CONF_ENDPOINT,
+    DOMAIN,
+    DPCode,
+)
 from .devices import (
     TuyaBLECoordinator,
     TuyaBLEData,
@@ -33,6 +42,8 @@ from .devices import (
     get_device_product_info,
 )
 from .tuya_ble import TuyaBLEDataPoint, TuyaBLEDataPointType, TuyaBLEDevice
+
+_LOGGER = logging.getLogger(__name__)
 
 S1_CATEGORY = "jtmspro"
 S1_PRODUCT_ID = "xqeob8h6"
@@ -57,6 +68,11 @@ S1_STORE_VERSION = 1
 S1_STORE_KEY = f"{DOMAIN}_jtmspro_lock_templates"
 S1_RUNTIME_STORE_KEY = "__s1_lock_template_store_v1"
 S1_UNLOCK_ERROR_TRANSLATION_KEY = "s1_unlock_templates_unavailable"
+S1_CLOUD_DEFAULT_ENDPOINT = "https://openapi.tuyaeu.com"
+S1_CLOUD_TIMEOUT_SECONDS = 15
+S1_CLOUD_DP70_STATUS_CODE = "check_code_set"
+S1_CLOUD_DP71_STATUS_CODE = "remote_pd_setkey_check"
+S1_CLOUD_DP71_PREFIX_LENGTH = 13
 
 
 def _harden_s1_store_permissions(path: str) -> None:
@@ -123,6 +139,109 @@ def _raise_v1_command_validation_error() -> NoReturn:
 def _build_v1_access_value() -> bytes:
     """Build the observed two-field V1 access action without replaying a frame."""
     return bytes([int(True)] * V1_ACCESS_FIELD_COUNT)
+
+
+def _s1_cloud_signed_get(
+    endpoint: str,
+    access_id: str,
+    access_secret: str,
+    path: str,
+    params: dict[str, str] | None,
+    token: str,
+) -> dict[str, Any]:
+    """Call one Tuya OpenAPI endpoint with HMAC-SHA256 request signing."""
+    import requests
+
+    sign_text = "GET\n" + hashlib.sha256(b"").hexdigest().lower() + "\n\n" + path
+    if params:
+        sign_text += "?" + "&".join(f"{key}={params[key]}" for key in sorted(params))
+    stamp = str(int(time.time() * 1000))
+    signature = (
+        hmac.new(
+            access_secret.encode(),
+            (access_id + token + stamp + sign_text).encode(),
+            hashlib.sha256,
+        )
+        .hexdigest()
+        .upper()
+    )
+    headers = {
+        "client_id": access_id,
+        "sign": signature,
+        "sign_method": "HMAC-SHA256",
+        "t": stamp,
+        "access_token": token,
+        "lang": "en",
+    }
+    response = requests.get(
+        endpoint + path,
+        params=params,
+        headers=headers,
+        timeout=S1_CLOUD_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    return payload if isinstance(payload, dict) else {}
+
+
+def _fetch_s1_cloud_templates_sync(
+    options: dict[str, Any], device_id: str
+) -> tuple[bytes, bytes] | None:
+    """Fetch one S1 lock's unlock-template material from Tuya cloud status."""
+    endpoint = str(options.get(CONF_ENDPOINT) or S1_CLOUD_DEFAULT_ENDPOINT).rstrip("/")
+    access_id = str(options.get(CONF_ACCESS_ID) or "")
+    access_secret = str(options.get(CONF_ACCESS_SECRET) or "")
+    if not access_id or not access_secret or not device_id:
+        return None
+
+    token_response = _s1_cloud_signed_get(
+        endpoint,
+        access_id,
+        access_secret,
+        "/v1.0/token",
+        {"grant_type": "1"},
+        "",
+    )
+    token_result = token_response.get("result")
+    token = (
+        str(token_result.get("access_token") or "")
+        if isinstance(token_result, dict)
+        else ""
+    )
+    if not token:
+        return None
+
+    device_response = _s1_cloud_signed_get(
+        endpoint,
+        access_id,
+        access_secret,
+        f"/v1.0/devices/{device_id}",
+        None,
+        token,
+    )
+    device_result = device_response.get("result")
+    status = device_result.get("status") if isinstance(device_result, dict) else None
+    if not isinstance(status, list):
+        return None
+    values = {
+        item.get("code"): item.get("value")
+        for item in status
+        if isinstance(item, dict) and item.get("code")
+    }
+    check_code_set = values.get(S1_CLOUD_DP70_STATUS_CODE)
+    setkey_check = values.get(S1_CLOUD_DP71_STATUS_CODE)
+    if not isinstance(check_code_set, str) or not isinstance(setkey_check, str):
+        return None
+    try:
+        dp70 = base64.b64decode(check_code_set, validate=True)
+        dp73 = base64.b64decode(setkey_check, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if len(dp70) < S1_DP70_MIN_LENGTH or len(dp73) < S1_CLOUD_DP71_PREFIX_LENGTH:
+        return None
+    timestamp = int(time.time()).to_bytes(4, "big", signed=False)
+    dp71 = dp73[:S1_CLOUD_DP71_PREFIX_LENGTH] + timestamp + b"\x00\x00"
+    return dp70, dp71
 
 
 @dataclass(slots=True, repr=False)
@@ -204,6 +323,38 @@ class TuyaBLES1TemplateStore:
         if dp70 is None or dp71 is None:
             return None
         return dp70, dp71
+
+    def seed_templates(self, device_id: str, dp70: bytes, dp71: bytes) -> bool:
+        """Persist one validated cloud-bootstrapped template pair."""
+        if not device_id or not isinstance(dp70, bytes) or not isinstance(dp71, bytes):
+            return False
+        if len(dp70) < S1_DP70_MIN_LENGTH or len(dp71) < S1_DP71_MIN_LENGTH:
+            return False
+
+        expected_metadata = {
+            "category": S1_CATEGORY,
+            "product_id": S1_PRODUCT_ID,
+            "format_version": S1_STORE_VERSION,
+        }
+        previous = self._data.get(device_id)
+        if isinstance(previous, dict) and any(
+            key in previous and previous[key] != expected
+            for key, expected in expected_metadata.items()
+        ):
+            return False
+
+        device_data = dict(previous) if isinstance(previous, dict) else {}
+        replacement = {
+            **device_data,
+            **expected_metadata,
+            "dp70_b64": base64.b64encode(dp70).decode("ascii"),
+            "dp71_b64": base64.b64encode(dp71).decode("ascii"),
+        }
+        if replacement == device_data:
+            return True
+        self._data[device_id] = replacement
+        self._backing_store.async_delay_save(self._snapshot, 0)
+        return True
 
     def discard_pending(self, device_id: str) -> None:
         """Forget incomplete or complete session-local material for one device."""
@@ -320,6 +471,69 @@ async def _async_get_s1_template_store(
         raise
     domain_data[S1_RUNTIME_STORE_KEY] = template_store
     return template_store
+
+
+def _s1_entry_for_device(
+    hass: HomeAssistant, device: TuyaBLEDevice
+) -> ConfigEntry | None:
+    """Find the Tuya BLE config entry owning this BLE device address."""
+    address = str(getattr(device, "address", "") or "").upper()
+    if not address:
+        return None
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        entry_address = str(entry.data.get(CONF_ADDRESS, "") or "").upper()
+        if entry_address == address:
+            return entry
+    return None
+
+
+async def _async_ensure_s1_cloud_templates(
+    hass: HomeAssistant,
+    device: TuyaBLEDevice,
+    store: TuyaBLES1TemplateStore,
+) -> bool:
+    """Seed a missing S1 template pair from the lock's Tuya cloud status."""
+    device_id = str(getattr(device, "device_id", "") or "")
+    if not device_id:
+        return False
+    if store.templates_for(device_id) is not None:
+        return True
+    entry = _s1_entry_for_device(hass, device)
+    if entry is None:
+        _LOGGER.warning(
+            "S1 template bootstrap: no matching Tuya BLE config entry found"
+        )
+        return False
+    options = {**dict(entry.data), **dict(entry.options)}
+    try:
+        templates = await hass.async_add_executor_job(
+            _fetch_s1_cloud_templates_sync,
+            options,
+            device_id,
+        )
+    except Exception as failure:  # noqa: BLE001 - never log secrets or payloads
+        _LOGGER.warning(
+            "S1 template bootstrap: Tuya cloud request failed (%s)",
+            type(failure).__name__,
+        )
+        return False
+    if templates is None:
+        _LOGGER.warning(
+            "S1 template bootstrap: Tuya cloud returned no usable template data"
+        )
+        return False
+    if not store.seed_templates(device_id, *templates):
+        _LOGGER.warning(
+            "S1 template bootstrap: unlock templates could not be stored safely"
+        )
+        return False
+    if store.templates_for(device_id) is None:
+        _LOGGER.warning(
+            "S1 template bootstrap: stored unlock templates failed validation"
+        )
+        return False
+    _LOGGER.info("S1 template bootstrap: unlock templates seeded for one S1 lock")
+    return True
 
 
 async def async_setup_entry(
@@ -655,6 +869,12 @@ class TuyaBLES1Lock(TuyaBLEEntity, LockEntity):
             self._attr_is_unlocking = True
             self.async_write_ha_state()
             try:
+                if self._template_store.templates_for(self._device.device_id) is None:
+                    await _async_ensure_s1_cloud_templates(
+                        self._hass,
+                        self._device,
+                        self._template_store,
+                    )
                 async with self._device.connection_lease("s1 unlock"):
                     session_epoch = self._device.current_session_epoch
                     if session_epoch is None:
